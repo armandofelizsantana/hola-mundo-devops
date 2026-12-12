@@ -1,0 +1,103 @@
+name: Publicar y desplegar Hola mundo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hola-mundo-production
+  cancel-in-progress: false
+
+env:
+  IMAGE: docker.io/arm0615/hola-mundo-devops
+
+jobs:
+  docker:
+    name: Construir y publicar en Docker Hub
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Iniciar sesión en Docker Hub
+        uses: docker/login-action@f4ef78c080cd8ba55a85445d5b36e214a81df20a
+        with:
+          username: arm0615
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y subir la imagen
+        id: build
+        uses: docker/build-push-action@3b5e8027fcad23fda98b2e3ac259d8d67585f671
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+
+  render:
+    name: Desplegar en Render y verificar
+    needs: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
+      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+      RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+    steps:
+      - name: Desplegar la imagen publicada
+        shell: bash
+        run: |
+          : "${RENDER_API_KEY:?Configura el secreto RENDER_API_KEY en GitHub}"
+          : "${RENDER_SERVICE_ID:?Configura la variable RENDER_SERVICE_ID en GitHub}"
+          : "${IMAGE_DIGEST:?Docker Hub no devolvió el digest de la imagen}"
+
+          service_url="https://api.render.com/v1/services/$RENDER_SERVICE_ID"
+          auth="Authorization: Bearer $RENDER_API_KEY"
+          image_ref="$IMAGE@$IMAGE_DIGEST"
+          payload=$(jq -cn --arg image "$image_ref" '{imageUrl: $image}')
+          deployment=$(curl --fail-with-body --silent --show-error --max-time 30 \
+            --header "$auth" --header 'Content-Type: application/json' \
+            --data "$payload" "$service_url/deploys")
+          deploy_id=$(jq -er '.id' <<< "$deployment")
+          echo "Despliegue solicitado: $deploy_id"
+
+          for attempt in {1..60}; do
+            deployment=$(curl --fail --silent --show-error --max-time 15 --retry 2 \
+              --header "$auth" "$service_url/deploys/$deploy_id")
+            status=$(jq -er '.status' <<< "$deployment")
+            echo "Estado de Render: $status"
+            case "$status" in
+              live) break ;;
+              *_failed|canceled|deactivated|skipped)
+                echo "::error::El despliegue de Render terminó con estado $status"
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          if [[ "$status" != live ]]; then
+            echo '::error::El despliegue de Render no llegó a live a tiempo'
+            exit 1
+          fi
+
+          service=$(curl --fail --silent --show-error --max-time 15 --retry 2 \
+            --header "$auth" "$service_url")
+          public_url=$(jq -er '.serviceDetails.url | select(length > 0)' <<< "$service")
+          status_code=$(curl --fail --silent --show-error --retry 3 --max-time 30 \
+            --output /dev/null --write-out '%{http_code}' "${public_url%/}/")
+          if [[ "$status_code" != 200 ]]; then
+            echo "::error::La aplicación respondió con HTTP $status_code"
+            exit 1
+          fi
+          printf '### Despliegue en producción\n\n- Aplicación: %s\n- Imagen: `%s`\n' \
+            "$public_url" "$image_ref" >> "$GITHUB_STEP_SUMMARY"
