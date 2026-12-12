@@ -14,6 +14,7 @@ concurrency:
 
 env:
   IMAGE: docker.io/arm0615/hola-mundo-devops
+  RENDER_PUBLIC_URL: https://hola-mundo-devops-9u58.onrender.com/
 
 jobs:
   docker:
@@ -66,9 +67,13 @@ jobs:
           auth="Authorization: Bearer $RENDER_API_KEY"
           image_ref="$IMAGE@$IMAGE_DIGEST"
           payload=$(jq -cn --arg image "$image_ref" '{imageUrl: $image}')
-          deployment=$(curl --fail-with-body --silent --show-error --max-time 30 \
+          if ! deployment=$(curl --fail-with-body --silent --show-error --max-time 30 \
             --header "$auth" --header 'Content-Type: application/json' \
-            --data "$payload" "$service_url/deploys")
+            --data "$payload" "$service_url/deploys"); then
+            jq -r 'if type == "object" then {code, message} else empty end' \
+              <<< "$deployment" || true
+            exit 1
+          fi
           deploy_id=$(jq -er '.id' <<< "$deployment")
           echo "Despliegue solicitado: $deploy_id"
 
@@ -90,14 +95,11 @@ jobs:
             exit 1
           fi
 
-          service=$(curl --fail --silent --show-error --max-time 15 --retry 2 \
-            --header "$auth" "$service_url")
-          public_url=$(jq -er '.serviceDetails.url | select(length > 0)' <<< "$service")
           status_code=$(curl --fail --silent --show-error --retry 3 --max-time 30 \
-            --output /dev/null --write-out '%{http_code}' "${public_url%/}/")
+            --output /dev/null --write-out '%{http_code}' "$RENDER_PUBLIC_URL")
           if [[ "$status_code" != 200 ]]; then
             echo "::error::La aplicación respondió con HTTP $status_code"
             exit 1
           fi
           printf '### Despliegue en producción\n\n- Aplicación: %s\n- Imagen: `%s`\n' \
-            "$public_url" "$image_ref" >> "$GITHUB_STEP_SUMMARY"
+            "$RENDER_PUBLIC_URL" "$image_ref" >> "$GITHUB_STEP_SUMMARY"
